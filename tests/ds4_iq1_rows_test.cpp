@@ -1,7 +1,7 @@
 // tests/ds4_iq1_rows_test.cpp - the CPU lane's IQ1_S rows (src/ds4/ds4_iq_cpu.cpp: iq_cpu_gate_up / iq_cpu_down, as
 // the engine calls them) against ggml-cpu's own dot, bit for bit: every row of random IQ1_S experts (any bit pattern is
-// a valid block: 11-bit grid indices, a 3-bit scale and the delta's sign), DeepSeek-V4.1-Flash's geometry and a smaller
-// one, 1 to 16 tokens a call, whole matrices and row ranges that start mid-way.  No GPU.
+// a valid block: 11-bit grid indices, a 3-bit scale and the delta's sign), DeepSeek-V4.1-Flash and sizes that span
+// a partial segment, 1 to 16 tokens a call, whole matrices and row ranges that start mid-way.  No GPU.
 //
 //   DS4_IQ1_PDEP=0 ds4_iq1_rows_test   the rows without pdep, on any CPU (the form AMD Zen / Zen+ / Zen 2 take by default)
 //   DS4_IQ1_PDEP=1 ds4_iq1_rows_test   the measured choice (the own rows where they time faster than ggml-cpu's dot)
@@ -116,7 +116,7 @@ int main() {
     struct Geo {
         int E, FF;
     };
-    for (const Geo g : {Geo{4096, 2048}, Geo{1024, 512}})
+    for (const Geo g : {Geo{5120, 2304}, Geo{4096, 2048}, Geo{1024, 512}, Geo{5376, 768}})
         for (int nt : {1, 2, 3, 4, 5, 7, 8, 9, 16}) {
             bad += check(g.E, g.FF, nt, 0, g.FF, 0, g.E, nt % 2 ? 10.0f : 0.0f, rng);   // whole matrices
             bad += check(g.E, g.FF, nt, 37, 37 + 64, 5, 5 + 129, 0.0f, rng);           // ranges mid-way (the pool's jobs)

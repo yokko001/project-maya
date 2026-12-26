@@ -1514,6 +1514,12 @@ CPUs they are timed against ggml-cpu's dot at the start and taken where 10 % fas
 wherever the one-GPU decode path allows IQ1_S's own rows (`DS4_IQ1S_ROWS`). Ryzen 9 5900X, an expert 4096 x 2048,
 one thread: 1 token 1.43 -> 1.14 ms, 4 tokens 3.2 -> 2.5 ms.
 
+On Sandy Bridge and Ivy Bridge (AVX, SSSE3 and SSE4.1), set `DS4_IQ1S_ROWS=1` in the engine environment
+to let the HIP CPU lane try the IQ1_S kernel. It uses 128-bit integer operations and AVX float accumulation.
+The startup check compares against the linked ggml-cpu dot bit for bit. It times batches of 1, 2 and 4 tokens
+until the new rows win by at least 10%, keeping the native path below that batch size. Look for
+`CPU lane iq1_s rows: ours (AVX)` in the engine log. Set `DS4_IQ1S_ROWS=0` to disable this path on these CPUs.
+
 | Setting | Default | |
 | --- | --- | --- |
 | `DS4_IQ1_PDEP` | `0` on AMD family 17h / Hygon, else `1` | `0`: the own IQ1_S rows on every call and setup, untimed (tests: `ds4_iq1_rows_test` checks them against ggml-cpu); `1`: the measured choice (the own rows, none of which take `pdep`, where they time faster than ggml-cpu's dot - one token too - while the one-GPU decode path allows them) |

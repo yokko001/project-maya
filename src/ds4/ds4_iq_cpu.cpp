@@ -1,8 +1,8 @@
 // src/ds4/ds4_iq_cpu.cpp - a GGUF's low-bit experts on the CPU lane (see ds4_gguf_cpu.hpp): the GLM CPU lane's native
 // experts (src/kernels/cpu/native_expert.cpp), whose arithmetic is ggml-cpu's - and for IQ3_XXS / IQ3_S (Maya-S's
 // down, Maya-M's gate / up / down), the IQ2s and IQ4_XS rows of our own, the same numbers bit for bit, faster.  On a
-// CPU with AVX but not AVX2 (Sandy / Ivy Bridge) the IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S rows in 128-bit integer form,
-// from the call's token count where they time faster than ggml-cpu's dot (iq_rows_avx1).
+// CPU with AVX but not AVX2 (Sandy / Ivy Bridge) the IQ1_S / IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S rows in 128-bit integer form,
+// from the call's token count where they time faster than ggml-cpu's dot (iq1s_rows_avx1 and iq_rows_avx1).
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_cpu_prepare_rows.hpp"
 
@@ -1099,6 +1099,73 @@ void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int n
     }
 }
 
+// Sandy/Ivy Bridge: expand 8 indices at once with SSSE3, then reuse the
+// two signed grids and the scale across tokens. Match ggml's AVX integer
+// lanes, including psignb's treatment of a -128 activation. Keep the
+// correction term separate until after the floating-point reduction.
+template<int NT>
+IQ_AVX1 void iq1s_rows_avx1(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y,
+                            float* const* out, int r0, int r1) {
+    constexpr int segment = 20;
+    const __m128i mul = _mm_setr_epi16(512, 64, 8, 1, 512, 64, 8, 1);
+    const __m128i one = _mm_set1_epi16(1);
+    for (int r = r0; r < r1; ++r) {
+        const auto* x = (const block_iq1_s*) (w + (size_t) r * rb);
+        __m256 sum[NT] = {};
+        float correction[NT] = {};
+        for (int base = 0; base < nb; base += segment) {
+            const int count = std::min(segment, nb - base);
+            alignas(16) uint16_t index[segment][32];
+            for (int j = 0; j < count; ++j) {
+                const auto& b = x[base + j];
+                const __m128i h = _mm_loadu_si128((const __m128i*) b.qh);
+                for (int k = 0; k < 4; ++k) {
+                    const __m128i mask = _mm_add_epi8(_mm_set1_epi8(4 * k),
+                        _mm_setr_epi8(0,1,0,1,0,1,0,1,2,3,2,3,2,3,2,3));
+                    const __m128i high = _mm_mullo_epi16(_mm_shuffle_epi8(h, mask), mul);
+                    const __m128i low = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*) (b.qs + 8 * k)));
+                    _mm_store_si128((__m128i*) &index[j][8 * k], _mm_or_si128(low,
+                        _mm_srli_epi16(_mm_and_si128(high, _mm_set1_epi16(0xe00)), 1)));
+                }
+            }
+            for (int j = 0; j < count; ++j) {
+                const int i = base + j;
+                const __m128i h = _mm_loadu_si128((const __m128i*) x[i].qh);
+                const __m128i scales = _mm_or_si128(one, _mm_and_si128(_mm_srli_epi16(h, 11), _mm_set1_epi16(14)));
+                const __m128i signed_scales = _mm_sign_epi16(scales, _mm_or_si128(h, one));
+                __m128i lo[NT] = {}, hi[NT] = {};
+                for (int k = 0; k < 8; ++k) {
+                    const auto* p = index[j] + 4 * k;
+                    const __m128i a = tab2(iq1s_grid, p[0], p[1]);
+                    const __m128i b = tab2(iq1s_grid, p[2], p[3]);
+                    const __m128i scale = _mm_set1_epi16(1 + ((x[i].qh[k] >> 11) & 14));
+                    for (int t = 0; t < NT; ++t) {
+                        const auto* q = (const __m128i*) (y[t][i].qs + 32 * k);
+                        const __m128i u = _mm_maddubs_epi16(_mm_abs_epi8(a), _mm_sign_epi8(_mm_loadu_si128(q), a));
+                        const __m128i v = _mm_maddubs_epi16(_mm_abs_epi8(b), _mm_sign_epi8(_mm_loadu_si128(q + 1), b));
+                        lo[t] = _mm_add_epi32(lo[t], _mm_madd_epi16(u, scale));
+                        hi[t] = _mm_add_epi32(hi[t], _mm_madd_epi16(v, scale));
+                    }
+                }
+                const float dx = ggml_fp16_to_fp32(x[i].d);
+                for (int t = 0; t < NT; ++t) {
+                    const auto* bs = (const __m128i*) y[t][i].bsums;
+                    const __m128i pairs = _mm_hadd_epi16(_mm_loadu_si128(bs), _mm_loadu_si128(bs + 1));
+                    __m128i delta = _mm_madd_epi16(signed_scales, pairs);
+                    delta = _mm_add_epi32(delta, _mm_srli_si128(delta, 8));
+                    delta = _mm_add_epi32(delta, _mm_srli_si128(delta, 4));
+                    const float d = dx * y[t][i].d;
+                    const __m256i lanes = _mm256_insertf128_si256(_mm256_castsi128_si256(lo[t]), hi[t], 1);
+                    sum[t] = _mm256_add_ps(sum[t], _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(lanes)));
+                    correction[t] += d * _mm_cvtsi128_si32(delta);
+                }
+            }
+        }
+        for (int t = 0; t < NT; ++t)
+            out[t][r - r0] = hsum_ggml1(sum[t]) + IQ1S_DELTA * correction[t];
+    }
+}
+
 void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 4) {   // (4 tokens a pass, as iq_rows_n: their accumulators stay in registers)
@@ -1108,6 +1175,15 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
         for (int t = 0; t < c; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
             o[t] = out[t0 + t];
+        }
+        if (isa().avx1) {
+            switch (c) {
+                case 1: iq1s_rows_avx1<1>(w, rb, nb, y, o, r0, r1); break;
+                case 2: iq1s_rows_avx1<2>(w, rb, nb, y, o, r0, r1); break;
+                case 3: iq1s_rows_avx1<3>(w, rb, nb, y, o, r0, r1); break;
+                default: iq1s_rows_avx1<4>(w, rb, nb, y, o, r0, r1); break;
+            }
+            continue;
         }
         switch (c) {
             case 1: iq1s_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
@@ -1480,16 +1556,16 @@ bool own_iq4(int type, bool no_timing) {
 #endif
 
 #if defined(IQ_X86)
-// (AVX without AVX2) own() for IQ3_XXS (k 0), IQ3_S (1), IQ2_XXS (2), IQ2_S (3): iq_rows_avx1, checked against
+// (AVX without AVX2) own() for IQ3_XXS (k 0), IQ3_S (1), IQ2_XXS (2), IQ2_S (3), IQ1_S (4). Checked against
 // ggml-cpu's dot (IQ2_XXS in both forms), then timed against the native lane's rows - on such a CPU the 128-bit rows of
 // src/kernels/cpu/iq_avx1.cpp (bit for bit ggml-cpu's dot too), or ggml-cpu's dot for a type they lack - at 1, 2 and 4
 // tokens a call; ours from the first count where they are clearly faster (10 %),
 // as the AVX-512 rows' x512_from.  A row's decode is the same work at one token, so the gain is in the calls of
 // several (a prompt's CPU share, parallel conversations, a verify window).  DS4_IQ_OWN=1: ours from one token, untimed.
-int g_avx1_from[4] = {1 << 30, 1 << 30, 1 << 30, 1 << 30};
+int g_avx1_from[5] = {1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30};
 bool own_avx1(int type, int k, int mode) {
-    static std::once_flag once[4];
-    static bool ok[4];
+    static std::once_flag once[5];
+    static bool ok[5];
     if (mode == 0) return false;
     std::call_once(once[k], [&] {
         const char* name = ggml_type_name((ggml_type) type);
@@ -1577,7 +1653,7 @@ bool own(int type) {
         build_avx1_tabs();
         return mode != 0 && (isa().avx2 || isa().avx1);
     }();
-    if (!isa().avx2) return isa().avx1 && k <= 3 && own_avx1(type, k, mode);   // (AVX without AVX2: the four IQ2 / IQ3)
+    if (!isa().avx2) return isa().avx1 && k <= 4 && own_avx1(type, k, mode);
     // (IQ2 on an AVX-512 CPU: timed against the GLM lane's AVX-512 rows like any native rows - on Sun's Zen 5 the
     //  blend form ran a lane call of IQ2_XXS 11 % faster at one thread, 6 % at 16; DS4_IQ_AVX2=0: the AVX-512 rows
     //  without timing, as before.  IQ1_S has no such rows)
@@ -1803,6 +1879,7 @@ bool own_nt(int type, int nt) {
     if (type == GGML_TYPE_IQ1_S && !iq1_no_pdep() && !g_iq1_on.load(std::memory_order_relaxed)) return false;
 #if defined(IQ_X86)
     if (!own(type)) return false;
+    if (isa().avx1 && type == GGML_TYPE_IQ1_S) return nt >= g_avx1_from[4];
     if (!isa().avx2) return nt >= g_avx1_from[type == GGML_TYPE_IQ3_XXS ? 0 : type == GGML_TYPE_IQ3_S ? 1 :
                                                type == GGML_TYPE_IQ2_XXS ? 2 : 3];   // (own_avx1's threshold)
     if (type == GGML_TYPE_IQ4_XS && nt > 1 && !g_iq4v_multi) return false;   // (the native lane's multi-token rows)

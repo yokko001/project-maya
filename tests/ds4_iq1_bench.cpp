@@ -1,9 +1,9 @@
 // tests/ds4_iq1_bench.cpp - the CPU lane's IQ1_S rows (src/ds4/ds4_iq_cpu.cpp) timed as cpu_experts_iq runs them: a
-// DeepSeek-V4.1-Flash expert (gate / up 2048 rows of 4096, down 4096 rows of 2048, all IQ1_S) in jobs of 64 rows, 1 to
+// DeepSeek-V4.1-Flash expert (gate / up 2304 rows of 5120, down 5120 rows of 2304, all IQ1_S) in jobs of 64 rows, 1 to
 // 4 tokens, on one thread and on a pool of N; every form's results checked against ggml-cpu's dot bit for bit first.
 // No GPU, no model (random blocks: any bit pattern is a valid IQ1_S block).
 //
-//   ds4_iq1_bench [threads=12] [experts=8] [reps=40]     (experts: the set cycled through - 8 x 4.9 MB is past L3)
+//   ds4_iq1_bench [threads=12] [experts=8] [reps=40]     (experts: the set cycled through - 8 x 6.9 MB is past L3)
 //   DS4_IQ1_BENCH_DUMP=file: the own rows' outputs of the check written there (to compare two builds byte for byte)
 #if defined(DS4_IQ1_BENCH_SRC)   // (another version of the source, e.g. the commit before, to compare: -DDS4_IQ1_BENCH_SRC=...)
 #include DS4_IQ1_BENCH_SRC
@@ -90,7 +90,7 @@ struct Expert {
     std::vector<uint8_t> gate, up, down;
 };
 
-constexpr int E = 4096, FF = 2048, RB = 64;
+constexpr int E = 5120, FF = 2304, RB = 64;
 
 // one expert's rows for nt tokens: gate / up jobs (64 rows of each), then the down's - the pool's two phases
 void expert(const Fn& fn, const Expert& x, const void* const* xa, const void* const* ha, int nt, std::vector<float>& yg,
